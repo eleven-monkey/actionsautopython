@@ -89,8 +89,8 @@ def synthesize_mimo_tts(text, output_file, voice_spec, api_key=None, max_retries
     key = (api_key if api_key is not None else get_mimo_api_key()).strip()
     if not key:
         raise RuntimeError(
-            "未找到 MIMO_KEY：请在仓库 Secrets 中配置 mimokey，"
-            "或将 api-key 设置为环境变量 MIMO_KEY。"
+            "未找到 MIMO_KEY：GitHub Actions 中请在仓库 Secrets 配置 mimokey（或 MIMO_KEY）；"
+            "本地运行时请设置环境变量 MIMO_KEY。"
         )
 
     parsed = parse_mimo_voice(voice_spec)

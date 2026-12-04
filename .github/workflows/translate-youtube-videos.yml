@@ -231,8 +231,15 @@ jobs:
         env:
           VOICE_NAME: ${{ env.VOICE_NAME }}
           VOICE_STYLE: ${{ env.VOICE_STYLE }}
-          MIMO_KEY: ${{ secrets.mimokey }}
+          # GitHub secret 名称不区分大小写，但下划线有区别：
+          # mimokey / MIMOKEY 与 MIMO_KEY 是不同的 secret，这里都兼容。
+          MIMO_KEY: ${{ secrets.mimokey || secrets.MIMO_KEY }}
         run: |
+          echo "MIMO_KEY 已配置: ${{ env.MIMO_KEY != '' }}"
+          if [[ "${VOICE_NAME}" == mimo:* ]] && [ -z "${MIMO_KEY}" ]; then
+            echo "::error::使用 mimo: 音色时必须在仓库 Secrets 中配置 mimokey（或 MIMO_KEY）"
+            exit 1
+          fi
           python tts.py --filepath 'subtitles/word_level_processed_translated.txt' --char "${VOICE_NAME}" --style "${VOICE_STYLE}"
 
       - name: Debug - List Files
