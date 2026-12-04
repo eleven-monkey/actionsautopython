@@ -45,7 +45,7 @@ on:
         default: 'true'
         type: boolean
       voice_name:
-        description: '朗读音色'
+        description: '朗读音色（mimo: 开头使用 MiMo TTS，API Key 取仓库 Secret mimokey）'
         required: true
         default: 'zh-CN-XiaoxiaoNeural'
         type: choice
@@ -53,6 +53,21 @@ on:
           - zh-CN-XiaoxiaoNeural
           - zh-CN-YunjianNeural
           - zh-CN-YunxiNeural
+          - mimo:mimo_default
+          - mimo:冰糖
+          - mimo:茉莉
+          - mimo:苏打
+          - mimo:白桦
+          - mimo:Mia
+          - mimo:Chloe
+          - mimo:Milo
+          - mimo:Dean
+          - mimo:voicedesign
+      voice_style:
+        description: 'MiMo 音色风格参数（如 开心、磁性、唱歌；voicedesign 时填声音描述）'
+        required: false
+        default: ''
+        type: string
       upload_bilibili:
         description: '上传到B站'
         required: true
@@ -88,6 +103,7 @@ jobs:
             echo "KEEP_TIMESTAMPS=${{ github.event.inputs.keep_timestamps }}"
             echo "USE_COOKIES=${{ github.event.inputs.use_cookies }}"
             echo "VOICE_NAME=${{ github.event.inputs.voice_name }}"
+            echo "VOICE_STYLE=${{ github.event.inputs.voice_style }}"
             echo "UPLOAD_BILIBILI=${{ github.event.inputs.upload_bilibili }}"
             echo "UPLOAD_DAILYMOTION=${{ github.event.inputs.upload_dailymotion }}"
           } >> "$GITHUB_ENV"
@@ -214,8 +230,10 @@ jobs:
       - name: 生成语音
         env:
           VOICE_NAME: ${{ env.VOICE_NAME }}
+          VOICE_STYLE: ${{ env.VOICE_STYLE }}
+          MIMO_KEY: ${{ secrets.mimokey }}
         run: |
-          python tts.py --filepath 'subtitles/word_level_processed_translated.txt' --char "${VOICE_NAME}"
+          python tts.py --filepath 'subtitles/word_level_processed_translated.txt' --char "${VOICE_NAME}" --style "${VOICE_STYLE}"
 
       - name: Debug - List Files
         run: |

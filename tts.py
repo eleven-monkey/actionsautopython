@@ -13,6 +13,8 @@ import subprocess
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import importlib
 
+from mimo_tts import is_mimo_voice, parse_mimo_voice, synthesize_mimo_tts
+
 def check_ffmpeg():
     """检查ffmpeg是否可用"""
     if not shutil.which('ffmpeg'):
@@ -25,8 +27,12 @@ def check_ffmpeg():
 async def text_to_speech(text, output_file, voice="zh-CN-XiaoxiaoNeural", max_retries=5):
     """
     将文本转换为语音并保存为音频文件
-    添加重试机制和延迟，处理edge-tts API的503错误
+    MiMo 音色走 mimo-v2.5-tts API；其余走 edge-tts（含重试机制）
     """
+    if is_mimo_voice(voice):
+        synthesize_mimo_tts(text, output_file, voice, max_retries=max_retries)
+        return
+
     retry_count = 0
     base_delay = 1  # 基础延迟时间（秒）
     while retry_count <= max_retries:
@@ -430,6 +436,7 @@ def process_from_args():
     import sys
     input_file = None
     selected_voice = None
+    voice_style = ""
     # Get file path and voice from command line arguments
     if "--filepath" in sys.argv:
         try:
@@ -445,9 +452,22 @@ def process_from_args():
         except (ValueError, IndexError):
             print("Error: --char requires a voice name.")
             return
+    if "--style" in sys.argv:
+        try:
+            voice_style = sys.argv[sys.argv.index("--style") + 1].strip()
+        except (ValueError, IndexError):
+            print("Error: --style requires a style parameter.")
+            return
     if input_file and selected_voice:
-        print(f"正在处理文件: {input_file} 使用朗读角色: {selected_voice}")
-        asyncio.run(process_text_file(input_file, voice=selected_voice))
+        final_voice = selected_voice
+        if voice_style:
+            if is_mimo_voice(final_voice) and not parse_mimo_voice(final_voice)["param"]:
+                # MiMo 音色：把风格参数拼成 'mimo:音色-风格'
+                final_voice = f"{final_voice}-{voice_style}"
+            elif not is_mimo_voice(final_voice):
+                print(f"警告：--style 仅对 MiMo 音色生效，已忽略 ({voice_style})")
+        print(f"正在处理文件: {input_file} 使用朗读角色: {final_voice}")
+        asyncio.run(process_text_file(input_file, voice=final_voice))
     else:
         print("错误：未提供输入文件路径或朗读角色。请使用 --filepath <file path> 和 --char <voice name> 参数指定。")
 
