@@ -16,6 +16,7 @@ import argparse
 import glob
 import shutil
 import subprocess
+import tempfile
 import pickle
 import time
 import json
@@ -66,7 +67,16 @@ def _ytdlp_prefix():
     return [exe] if exe else [sys.executable, '-m', 'yt_dlp']
 
 
-def _build_ytdlp_cmd(cookies_file: Optional[str], extra_args: list) -> list:
+def _copy_cookies_temp(cookies_file: str) -> str:
+    """拷贝 cookies 文件到临时路径，避免 yt-dlp 写回污染原文件。"""
+    fd, tmp_path = tempfile.mkstemp(prefix='yt_cookies_', suffix='.txt')
+    os.close(fd)
+    shutil.copyfile(cookies_file, tmp_path)
+    return tmp_path
+
+
+def _build_ytdlp_cmd(cookies_file: Optional[str], extra_args: list,
+                     player_client: str = 'default,-web_safari') -> list:
     """组装 yt-dlp 命令：前缀 → cookies → 公共 extractor 参数 → 业务参数。
 
     注意 cookies 必须插在「完整前缀」之后，不能写死 cmd[1:1]，
@@ -76,13 +86,53 @@ def _build_ytdlp_cmd(cookies_file: Optional[str], extra_args: list) -> list:
     if cookies_file and os.path.exists(cookies_file):
         cmd += ['--cookies', cookies_file]
     cmd += [
-        '--extractor-args', 'youtube:player_client=default,-web_safari',
+        '--extractor-args', f'youtube:player_client={player_client}',
         '--extractor-args', 'youtube:js_runtime=/usr/local/bin/deno',
         '--remote-components', 'ejs:github',
         '--no-playlist',
     ]
     cmd += extra_args
     return cmd
+
+
+def _run_ytdlp_with_fallback(cookies_file: Optional[str], extra_args: list,
+                             label: str, skip_fallback_on: tuple = ()) -> tuple:
+    """执行 yt-dlp：先试 cookies 模式，失败后自动回退到无 cookies 的 visionos 模式。
+
+    使用临时 cookies 副本，防止 yt-dlp 运行结束时写回污染原文件。
+    若错误命中 skip_fallback_on（如格式不可用），则不触发模式回退，交由外层换格式。
+    """
+    strategies = []
+    if cookies_file and os.path.exists(cookies_file):
+        strategies.append(('cookies', True, 'default,-web_safari'))
+    strategies.append(('visionos(无cookies)', False, 'visionos'))
+
+    rc, out, err = 1, '', 'yt-dlp 未执行'
+    for idx, (mode_name, use_cookies, player_client) in enumerate(strategies):
+        tmp_cookies = None
+        try:
+            if use_cookies:
+                tmp_cookies = _copy_cookies_temp(cookies_file)
+                print(f"[{mode_name}] 使用cookies副本执行: {label}")
+            else:
+                print(f"[{mode_name}] 使用 visionos 无cookies 模式执行: {label}")
+            cmd = _build_ytdlp_cmd(tmp_cookies, extra_args, player_client=player_client)
+            print(f"执行命令: {' '.join(cmd)}")
+            rc, out, err = _run_ytdlp(cmd, f"{label}[{mode_name}]")
+        finally:
+            if tmp_cookies and os.path.exists(tmp_cookies):
+                try:
+                    os.remove(tmp_cookies)
+                except OSError:
+                    pass
+
+        if rc == 0:
+            return rc, out, err
+        if skip_fallback_on and any(k in err for k in skip_fallback_on):
+            return rc, out, err
+        if idx < len(strategies) - 1:
+            print(f"{label} 在 {mode_name} 模式下失败，回退尝试 {strategies[idx + 1][0]} 模式...")
+    return rc, out, err
 
 
 def _run_ytdlp(cmd: list, label: str) -> tuple:
@@ -348,20 +398,13 @@ def download_youtube_video(url: str, output_path: str, cookies_file: str = None)
     for format_selector in format_selectors:
         print(f"尝试使用格式选择器: {format_selector}")
 
-        cmd = _build_ytdlp_cmd(cookies_file, [
-            '-f', format_selector,
-            '-o', output_path,
-            url,
-        ])
-
-        # 添加cookies支持
-        if cookies_file and os.path.exists(cookies_file):
-            print(f"使用cookies文件: {cookies_file}")
-
         print(f"正在从URL下载视频: {url}")
-        print(f"执行命令: {' '.join(cmd)}")
-
-        rc, _, err = _run_ytdlp(cmd, f"下载视频({format_selector})")
+        rc, _, err = _run_ytdlp_with_fallback(
+            cookies_file,
+            ['-f', format_selector, '-o', output_path, url],
+            f"下载视频({format_selector})",
+            skip_fallback_on=("Requested format is not available",),
+        )
         if rc == 0:
             print(f"视频已成功下载到 {output_path}")
             return True
@@ -404,20 +447,12 @@ def replace_audio_track(video_path: str, audio_path: str, output_path: str) -> b
 
 def download_thumbnail(url: str, output_path: str, cookies_file: str = None) -> bool:
     """下载YouTube视频的缩略图，使用 subprocess 调用 yt-dlp"""
-    cmd = _build_ytdlp_cmd(cookies_file, [
-        '--skip-download',
-        '--write-thumbnail',
-        '-o', output_path,
-        url,
-    ])
-
-    # 添加cookies支持
-    if cookies_file and os.path.exists(cookies_file):
-        print(f"使用cookies文件: {cookies_file}")
-
     print(f"正在下载URL的缩略图: {url}")
-    print(f"执行命令: {' '.join(cmd)}")
-    rc, _, err = _run_ytdlp(cmd, "下载缩略图")
+    rc, _, err = _run_ytdlp_with_fallback(
+        cookies_file,
+        ['--skip-download', '--write-thumbnail', '-o', output_path, url],
+        "下载缩略图",
+    )
     if rc == 0:
         print(f"缩略图已成功下载")  # yt-dlp 会自动添加后缀，output_path 只是模板
         return True
@@ -607,18 +642,11 @@ def generate_upload_config(youtube_url: str, api_config_file: str, output_path: 
         print("警告: 未从文件或环境中加载到AI配置，AI翻译将会回退到原始标题。")
 
     # 获取YouTube视频标题
-    cmd = _build_ytdlp_cmd(cookies_file, [
-        '--dump-json',
-        '--skip-download',
-        youtube_url,
-    ])
-
-    # cookies支持
-    if cookies_file and os.path.exists(cookies_file):
-        print(f"获取标题时使用cookies文件: {cookies_file}")
-
-    print(f"获取标题命令: {' '.join(cmd)}")
-    rc, stdout, err = _run_ytdlp(cmd, "获取视频标题")
+    rc, stdout, err = _run_ytdlp_with_fallback(
+        cookies_file,
+        ['--dump-json', '--skip-download', youtube_url],
+        "获取视频标题",
+    )
     if rc != 0:
         print(f"获取视频标题失败 (yt-dlp error): {err}")
         return {}

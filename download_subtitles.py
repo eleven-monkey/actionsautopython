@@ -7,6 +7,7 @@ import shutil
 import sys
 import time
 import subprocess
+import tempfile
 from yt_dlp import YoutubeDL
 
 # ========== 可调参数 ==========
@@ -207,7 +208,7 @@ def _ytdlp_prefix():
     return [sys.executable, '-m', 'yt_dlp']
 
 
-def _build_subtitle_cmd(url, sub_lang, cookies_file=None):
+def _build_subtitle_cmd(url, sub_lang, cookies_file=None, player_client='default,-web_safari'):
     """构造单次 yt-dlp 字幕下载命令。"""
     # 注意：cookies 必须插在「完整前缀」之后，不能写死 cmd[1:1]，
     # 否则前缀为 [python, -m, yt_dlp] 时会被插到 python 和 -m 之间。
@@ -215,7 +216,7 @@ def _build_subtitle_cmd(url, sub_lang, cookies_file=None):
     if cookies_file and os.path.exists(cookies_file):
         cmd += ['--cookies', cookies_file]
     cmd += [
-        '--extractor-args', 'youtube:player_client=default,-web_safari',
+        '--extractor-args', f'youtube:player_client={player_client}',
         # Explicitly point to the Deno path we set up
         '--extractor-args', 'youtube:js_runtime=/usr/local/bin/deno',
         '--remote-components', 'ejs:github',
@@ -271,59 +272,89 @@ def _finalize_vtt(original_vtt_file):
     return new_vtt_file
 
 
+def _copy_cookies_temp(cookies_file):
+    """拷贝 cookies 文件到临时路径，避免 yt-dlp 写回污染原文件。"""
+    fd, tmp_path = tempfile.mkstemp(prefix='yt_cookies_', suffix='.txt')
+    os.close(fd)
+    shutil.copyfile(cookies_file, tmp_path)
+    return tmp_path
+
+
 def download_subtitles(url, cookies_file=None):
     """下载YouTube视频的字幕。
 
-    按 SUB_LANG_CANDIDATES 顺序尝试候选语言，每个候选遇到 429/Too Many Requests
-    时做指数退避重试；全部失败则返回 None。
+    策略顺序：
+      1) 若提供了 cookies_file 且存在：先试 cookies 模式（player_client=default,-web_safari，
+         每次使用临时副本防止 yt-dlp 覆写原文件）
+      2) 若 cookies 模式失败或未提供 cookies：回退到无 cookies 的 visionos 模式
+    每种模式下均按 SUB_LANG_CANDIDATES 顺序尝试，遇到 429/Too Many Requests 时做指数退避重试。
     """
+    strategies = []
     if cookies_file and os.path.exists(cookies_file):
-        print(f"使用cookies文件: {cookies_file}")
+        print(f"使用cookies文件: {cookies_file}（失败后自动回退 visionos 无cookies 模式）")
+        strategies.append(('cookies', True, 'default,-web_safari'))
     else:
-        print("未提供cookies文件或文件不存在，尝试无cookies下载")
+        print("未提供cookies文件或文件不存在，直接使用 visionos 无cookies 模式")
+    strategies.append(('visionos(无cookies)', False, 'visionos'))
 
-    for sub_lang in SUB_LANG_CANDIDATES:
-        cmd = _build_subtitle_cmd(url, sub_lang, cookies_file)
+    for mode_name, use_cookies, player_client in strategies:
+        print(f"\n----- 尝试字幕下载模式: {mode_name} (player_client={player_client}) -----")
+        for sub_lang in SUB_LANG_CANDIDATES:
+            for attempt in range(1, SUB_RETRY_ATTEMPTS + 1):
+                if attempt > 1:
+                    delay = SUB_RETRY_BASE_DELAY * (2 ** (attempt - 2))
+                    print(f"[重试] 模式 {mode_name} / 语言 {sub_lang!r} 第 {attempt}/{SUB_RETRY_ATTEMPTS} 次，等待 {delay}s ...")
+                    time.sleep(delay)
 
-        for attempt in range(1, SUB_RETRY_ATTEMPTS + 1):
-            if attempt > 1:
-                delay = SUB_RETRY_BASE_DELAY * (2 ** (attempt - 2))
-                print(f"[重试] 语言 {sub_lang!r} 第 {attempt}/{SUB_RETRY_ATTEMPTS} 次，等待 {delay}s ...")
-                time.sleep(delay)
+                tmp_cookies = None
+                try:
+                    if use_cookies:
+                        tmp_cookies = _copy_cookies_temp(cookies_file)
+                    cmd = _build_subtitle_cmd(
+                        url, sub_lang,
+                        cookies_file=tmp_cookies,
+                        player_client=player_client,
+                    )
 
-            _clean_vtt_dir()
-            print(f"执行命令: {' '.join(cmd)}")
-            try:
-                result = subprocess.run(
-                    cmd, capture_output=True, text=True,
-                    encoding='utf-8', errors='ignore'
-                )
-            except Exception as e:
-                # 这类错误（找不到可执行文件等）重试也没用，直接换下一个候选语言
-                print(f"下载失败（无法执行 yt-dlp）: {e}")
-                break
+                    _clean_vtt_dir()
+                    print(f"执行命令: {' '.join(cmd)}")
+                    try:
+                        result = subprocess.run(
+                            cmd, capture_output=True, text=True,
+                            encoding='utf-8', errors='ignore'
+                        )
+                    except Exception as e:
+                        # 这类错误（找不到可执行文件等）重试也没用，直接换下一个候选语言
+                        print(f"下载失败（无法执行 yt-dlp）: {e}")
+                        break
+                finally:
+                    if tmp_cookies and os.path.exists(tmp_cookies):
+                        try:
+                            os.remove(tmp_cookies)
+                        except OSError:
+                            pass
 
-            if result.returncode == 0:
-                vtt_file = _pick_vtt_file(sub_lang)
-                if not vtt_file:
-                    print(f"命令成功但未找到 .vtt 文件（sub_lang={sub_lang!r}）")
+                if result.returncode == 0:
+                    vtt_file = _pick_vtt_file(sub_lang)
+                    if not vtt_file:
+                        print(f"命令成功但未找到 .vtt 文件（模式={mode_name}, sub_lang={sub_lang!r}）")
+                        break
+                    finalized = _finalize_vtt(vtt_file)
+                    if finalized:
+                        print(f"使用模式 {mode_name} / 候选语言 {sub_lang!r} 成功")
+                        return finalized
+                    # 拿到了文件但解析不出句子，换下一个候选语言
                     break
-                finalized = _finalize_vtt(vtt_file)
-                if finalized:
-                    print(f"使用候选语言 {sub_lang!r} 成功")
-                    return finalized
-                # 拿到了文件但解析不出句子，换下一个候选语言
-                break
 
-            err = (result.stderr or '').strip()
-            print(f"下载失败 (sub_lang={sub_lang!r}, 第 {attempt}/{SUB_RETRY_ATTEMPTS} 次): {err}")
-            # 只有限流类错误才值得重试；其他错误直接换下一个候选语言
-            if '429' not in err and 'Too Many Requests' not in err:
-                break
+                err = (result.stderr or '').strip()
+                print(f"下载失败 (模式={mode_name}, sub_lang={sub_lang!r}, 第 {attempt}/{SUB_RETRY_ATTEMPTS} 次): {err}")
+                # 只有限流类错误才值得重试；其他错误直接换下一个候选语言
+                if '429' not in err and 'Too Many Requests' not in err:
+                    break
 
-        print(f"候选语言 {sub_lang!r} 未能获取可用字幕，尝试下一个候选")
+            print(f"模式 {mode_name} / 候选语言 {sub_lang!r} 未能获取可用字幕，尝试下一个候选")
 
-    print("所有候选语言均下载失败。")
+    print("所有模式与候选语言均下载失败。")
     return None
 
 def process_vtt_file(vtt_file):
